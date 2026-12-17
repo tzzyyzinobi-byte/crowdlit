@@ -1,0 +1,698 @@
+name: Build CrowdLite
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write mod source files
+        run: |
+          cat > manifest.json <<'CROWDLITE_EOF'
+          {
+            "schema_version": 1,
+            "id": "crowdlite",
+            "name": "CrowdLite Probe",
+            "author": "Claude (for personal testing)",
+            "version": "0.1.0",
+            "description": "Diagnostic mod: measures frame time and draw calls with many players/items and checks which renderer functions Minecraft exports. Does not change gameplay yet.",
+            "type": "preload-native",
+            "entry": "libcrowdlite.so",
+            "minecraft_versions": []
+          }
+          CROWDLITE_EOF
+          cat > CMakeLists.txt <<'CROWDLITE_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(crowdlite LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Build this with the Android NDK toolchain (arm64-v8a).")
+          endif()
+
+          set(PRELOADER_ANDROID_ROOT
+              "${CMAKE_CURRENT_LIST_DIR}/preloader-android"
+              CACHE PATH "Path to a checkout of LiteLDev/preloader-android")
+          if(NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/Mod.hpp")
+              message(FATAL_ERROR "Missing preloader-android checkout at ${PRELOADER_ANDROID_ROOT}")
+          endif()
+
+          include(FetchContent)
+          if(NOT TARGET fmt::fmt)
+              FetchContent_Declare(fmt
+                  GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+                  GIT_TAG 11.2.0)
+              set(FMT_DOC OFF CACHE BOOL "" FORCE)
+              set(FMT_TEST OFF CACHE BOOL "" FORCE)
+              set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+              FetchContent_MakeAvailable(fmt)
+          endif()
+
+          # Same layout as LeviLaunchroid's own example mod: build the preloader SDK
+          # target so we link against its API; the launcher supplies the real one at runtime.
+          if(NOT TARGET preloader)
+              add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/_preloader_android")
+          endif()
+
+          set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out/${ANDROID_ABI}")
+
+          find_library(LL_LOG_LIB log)
+
+          add_library(crowdlite SHARED src/CrowdLite.cpp)
+          set_target_properties(crowdlite PROPERTIES OUTPUT_NAME "crowdlite")
+          target_include_directories(crowdlite PRIVATE "${PRELOADER_ANDROID_ROOT}/include")
+          target_link_libraries(crowdlite PRIVATE fmt::fmt preloader)
+          if(LL_LOG_LIB)
+              target_link_libraries(crowdlite PRIVATE "${LL_LOG_LIB}")
+          endif()
+          target_compile_options(crowdlite PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra)
+          CROWDLITE_EOF
+          mkdir -p src
+          cat > src/CrowdLite.cpp <<'CROWDLITE_EOF'
+          // CrowdLite Probe v0.1 - a diagnostic native mod for LeviLauncher (Android, arm64).
+          //
+          // It does NOT change gameplay yet. It measures where frame time goes when many
+          // players / dropped items are on screen, and checks whether Minecraft exports
+          // the renderer functions a real fix would need to hook. The results go into a
+          // plain-text report you can send back, so the actual fix can be written from data.
+
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          #include <dlfcn.h>
+          #include <elf.h>
+          #include <link.h>
+          #include <sys/system_properties.h>
+          #include <time.h>
+
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <filesystem>
+          #include <fstream>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <thread>
+          #include <vector>
+
+          namespace {
+
+          using Clock = std::chrono::steady_clock;
+
+          // ---- minimal GL/EGL typedefs (avoids needing the GLES headers) -------------
+          using GLenum = unsigned int;
+          using GLint = int;
+          using GLsizei = int;
+          using SwapFn = unsigned int (*)(void *, void *);
+          using DrawElementsFn = void (*)(GLenum, GLsizei, GLenum, const void *);
+          using DrawArraysFn = void (*)(GLenum, GLint, GLsizei);
+          using DrawElementsInstFn = void (*)(GLenum, GLsizei, GLenum, const void *,
+                                              GLsizei);
+          using DrawArraysInstFn = void (*)(GLenum, GLint, GLsizei, GLsizei);
+
+          SwapFn gOrigSwap = nullptr;
+          DrawElementsFn gOrigDrawElements = nullptr;
+          DrawArraysFn gOrigDrawArrays = nullptr;
+          DrawElementsInstFn gOrigDrawElementsInst = nullptr;
+          DrawArraysInstFn gOrigDrawArraysInst = nullptr;
+
+          constexpr const char *kModuleId = "crowdlite.probe";
+          constexpr const char *kSceneNames[] = {"Empty area", "Crowd of players",
+                                                 "Dropped items", "Other"};
+          constexpr int kSceneCount = 4;
+
+          std::atomic_bool gActive{true};
+          std::atomic_bool gLogFrames{true};
+          std::atomic_int gScene{0};
+          std::atomic_bool gStop{false};
+
+          // Counters written by the GL detours (render thread), read at each swap.
+          std::atomic<uint64_t> gDraws{0};
+          std::atomic<uint64_t> gIndices{0};
+          std::atomic<uint64_t> gInstanced{0};
+          std::atomic<uint64_t> gDrawNs{0};
+          std::atomic<uint64_t> gFramesSeen{0};
+
+          // ---- report output -----------------------------------------------------------
+          std::mutex gReportMutex;
+          std::vector<std::string> gReportPaths;
+          size_t gReportBytes = 0;
+          constexpr size_t kReportCap = 2u * 1024u * 1024u;
+          Clock::time_point gT0 = Clock::now();
+
+          double secondsSinceStart() {
+            return std::chrono::duration<double>(Clock::now() - gT0).count();
+          }
+
+          void writeReport(const std::string &text, bool truncate = false) {
+            std::lock_guard<std::mutex> lock(gReportMutex);
+            if (truncate) {
+              gReportBytes = 0;
+            }
+            if (gReportBytes > kReportCap) {
+              return;
+            }
+            gReportBytes += text.size() + 1;
+            for (const auto &path : gReportPaths) {
+              std::ofstream out(path, truncate ? std::ios::trunc : std::ios::app);
+              if (out) {
+                out << text << '\n';
+              }
+            }
+          }
+
+          uint64_t nowNs() {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                   static_cast<uint64_t>(ts.tv_nsec);
+          }
+
+          std::string prop(const char *name) {
+            char buf[PROP_VALUE_MAX] = {0};
+            __system_property_get(name, buf);
+            return buf;
+          }
+
+          // ---- GL detours ---------------------------------------------------------------
+          void drawElementsDetour(GLenum mode, GLsizei count, GLenum type,
+                                  const void *indices) {
+            gDraws.fetch_add(1, std::memory_order_relaxed);
+            gIndices.fetch_add(count > 0 ? static_cast<uint64_t>(count) : 0,
+                               std::memory_order_relaxed);
+            const uint64_t t0 = nowNs();
+            gOrigDrawElements(mode, count, type, indices);
+            gDrawNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
+          }
+
+          void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
+            gDraws.fetch_add(1, std::memory_order_relaxed);
+            gIndices.fetch_add(count > 0 ? static_cast<uint64_t>(count) : 0,
+                               std::memory_order_relaxed);
+            const uint64_t t0 = nowNs();
+            gOrigDrawArrays(mode, first, count);
+            gDrawNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
+          }
+
+          void drawElementsInstDetour(GLenum mode, GLsizei count, GLenum type,
+                                      const void *indices, GLsizei instances) {
+            gDraws.fetch_add(1, std::memory_order_relaxed);
+            gInstanced.fetch_add(1, std::memory_order_relaxed);
+            gIndices.fetch_add(count > 0 ? static_cast<uint64_t>(count) : 0,
+                               std::memory_order_relaxed);
+            const uint64_t t0 = nowNs();
+            gOrigDrawElementsInst(mode, count, type, indices, instances);
+            gDrawNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
+          }
+
+          void drawArraysInstDetour(GLenum mode, GLint first, GLsizei count,
+                                    GLsizei instances) {
+            gDraws.fetch_add(1, std::memory_order_relaxed);
+            gInstanced.fetch_add(1, std::memory_order_relaxed);
+            gIndices.fetch_add(count > 0 ? static_cast<uint64_t>(count) : 0,
+                               std::memory_order_relaxed);
+            const uint64_t t0 = nowNs();
+            gOrigDrawArraysInst(mode, first, count, instances);
+            gDrawNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
+          }
+
+          // ---- per-window frame statistics (touched only by the swap thread) ---------
+          struct Window {
+            bool started = false;
+            Clock::time_point start{};
+            Clock::time_point last{};
+            uint32_t frames = 0;
+            uint32_t slow = 0; // frames longer than 33 ms
+            double sumMs = 0;
+            double maxMs = 0;
+            uint64_t sumDraws = 0;
+            uint64_t maxDraws = 0;
+            uint64_t drawsAtWorst = 0;
+            uint64_t sumIndices = 0;
+            uint64_t sumInstanced = 0;
+            uint64_t sumDrawNs = 0;
+            uint64_t sumSwapNs = 0;
+          };
+          Window gWin;
+
+          void flushWindow(Clock::time_point now) {
+            if (gWin.frames > 0 && gLogFrames.load()) {
+              const double secs = std::chrono::duration<double>(now - gWin.start).count();
+              const double n = static_cast<double>(gWin.frames);
+              char line[512];
+              std::snprintf(
+                  line, sizeof(line),
+                  "[t=%6.1fs] scene=%-16s fps=%5.1f frame avg=%5.1fms max=%6.1fms "
+                  "slow(>33ms)=%u | draws/frame avg=%.0f max=%llu (on worst frame=%llu) "
+                  "indices/frame=%.0f instanced/frame=%.1f | draw-submit=%.2fms/frame "
+                  "swap-wait=%.2fms/frame",
+                  secondsSinceStart(), kSceneNames[std::clamp(gScene.load(), 0, kSceneCount - 1)],
+                  n / std::max(secs, 0.001), gWin.sumMs / n, gWin.maxMs, gWin.slow,
+                  static_cast<double>(gWin.sumDraws) / n,
+                  static_cast<unsigned long long>(gWin.maxDraws),
+                  static_cast<unsigned long long>(gWin.drawsAtWorst),
+                  static_cast<double>(gWin.sumIndices) / n,
+                  static_cast<double>(gWin.sumInstanced) / n,
+                  static_cast<double>(gWin.sumDrawNs) / n / 1e6,
+                  static_cast<double>(gWin.sumSwapNs) / n / 1e6);
+              writeReport(line);
+            }
+            gWin = Window{};
+            gWin.started = true;
+            gWin.start = gWin.last = now;
+          }
+
+          unsigned int swapDetour(void *display, void *surface) {
+            if (!gActive.load(std::memory_order_relaxed)) {
+              return gOrigSwap ? gOrigSwap(display, surface) : 0;
+            }
+            const auto now = Clock::now();
+            const uint64_t draws = gDraws.exchange(0);
+            const uint64_t indices = gIndices.exchange(0);
+            const uint64_t inst = gInstanced.exchange(0);
+            const uint64_t drawNs = gDrawNs.exchange(0);
+
+            if (!gWin.started) {
+              gWin.started = true;
+              gWin.start = gWin.last = now;
+            } else {
+              const double ms =
+                  std::chrono::duration<double, std::milli>(now - gWin.last).count();
+              gWin.last = now;
+              gWin.frames++;
+              gFramesSeen.fetch_add(1, std::memory_order_relaxed);
+              gWin.sumMs += ms;
+              if (ms > 33.4) {
+                gWin.slow++;
+              }
+              if (ms > gWin.maxMs) {
+                gWin.maxMs = ms;
+                gWin.drawsAtWorst = draws;
+              }
+              gWin.sumDraws += draws;
+              gWin.maxDraws = std::max(gWin.maxDraws, draws);
+              gWin.sumIndices += indices;
+              gWin.sumInstanced += inst;
+              gWin.sumDrawNs += drawNs;
+            }
+
+            const uint64_t t0 = nowNs();
+            const unsigned int result = gOrigSwap ? gOrigSwap(display, surface) : 0;
+            gWin.sumSwapNs += nowNs() - t0;
+
+            if (now - gWin.start >= std::chrono::seconds(2)) {
+              flushWindow(now);
+            }
+            return result;
+          }
+
+          // ---- symbol probe -------------------------------------------------------------
+          struct FindCtx {
+            const char *needle = "libminecraftpe.so";
+            bool found = false;
+            uintptr_t bias = 0;
+            const Elf64_Phdr *phdr = nullptr;
+            int phnum = 0;
+            std::string name;
+          };
+
+          int phdrCallback(dl_phdr_info *info, size_t, void *data) {
+            auto *ctx = static_cast<FindCtx *>(data);
+            if (info->dlpi_name && std::strstr(info->dlpi_name, ctx->needle)) {
+              ctx->found = true;
+              ctx->bias = static_cast<uintptr_t>(info->dlpi_addr);
+              ctx->phdr = reinterpret_cast<const Elf64_Phdr *>(info->dlpi_phdr);
+              ctx->phnum = info->dlpi_phnum;
+              ctx->name = info->dlpi_name;
+              return 1;
+            }
+            return 0;
+          }
+
+          size_t gnuHashSymbolCount(const uint32_t *gnu) {
+            const uint32_t nbuckets = gnu[0];
+            const uint32_t symoffset = gnu[1];
+            const uint32_t bloomSize = gnu[2];
+            const auto *bloom = reinterpret_cast<const uint64_t *>(gnu + 4);
+            const auto *buckets = reinterpret_cast<const uint32_t *>(bloom + bloomSize);
+            const auto *chain = buckets + nbuckets;
+            uint32_t maxIdx = 0;
+            for (uint32_t i = 0; i < nbuckets; ++i) {
+              maxIdx = std::max(maxIdx, buckets[i]);
+            }
+            if (maxIdx < symoffset) {
+              return symoffset;
+            }
+            while (!(chain[maxIdx - symoffset] & 1u)) {
+              ++maxIdx;
+            }
+            return static_cast<size_t>(maxIdx) + 1;
+          }
+
+          void runSymbolProbe() {
+            FindCtx ctx;
+            const auto deadline = Clock::now() + std::chrono::seconds(240);
+            while (!gStop.load() && Clock::now() < deadline) {
+              ctx = FindCtx{};
+              dl_iterate_phdr(phdrCallback, &ctx);
+              if (ctx.found) {
+                break;
+              }
+              std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            if (gStop.load()) {
+              return;
+            }
+            if (!ctx.found) {
+              writeReport("[probe] libminecraftpe.so was not found in the process within "
+                          "240s.");
+              return;
+            }
+            // Give the game a moment to finish relocating the library.
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+
+            const Elf64_Dyn *dyn = nullptr;
+            for (int i = 0; i < ctx.phnum; ++i) {
+              if (ctx.phdr[i].p_type == PT_DYNAMIC) {
+                dyn = reinterpret_cast<const Elf64_Dyn *>(ctx.bias + ctx.phdr[i].p_vaddr);
+              }
+            }
+            if (!dyn) {
+              writeReport("[probe] no PT_DYNAMIC segment in " + ctx.name);
+              return;
+            }
+
+            uintptr_t symtab = 0, strtab = 0, hash = 0, gnuHash = 0;
+            size_t strsz = 0;
+            for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; ++d) {
+              switch (d->d_tag) {
+              case DT_SYMTAB: symtab = d->d_un.d_ptr; break;
+              case DT_STRTAB: strtab = d->d_un.d_ptr; break;
+              case DT_STRSZ: strsz = d->d_un.d_val; break;
+              case DT_HASH: hash = d->d_un.d_ptr; break;
+              case DT_GNU_HASH: gnuHash = d->d_un.d_ptr; break;
+              default: break;
+              }
+            }
+            const auto fix = [&](uintptr_t p) { return p && p < ctx.bias ? p + ctx.bias : p; };
+            symtab = fix(symtab);
+            strtab = fix(strtab);
+            hash = fix(hash);
+            gnuHash = fix(gnuHash);
+
+            size_t nsyms = 0;
+            if (hash) {
+              nsyms = reinterpret_cast<const uint32_t *>(hash)[1];
+            } else if (gnuHash) {
+              nsyms = gnuHashSymbolCount(reinterpret_cast<const uint32_t *>(gnuHash));
+            }
+            if (!symtab || !strtab || nsyms == 0) {
+              writeReport("[probe] could not read the dynamic symbol table of " +
+                          ctx.name);
+              return;
+            }
+
+            static const char *kKeywords[] = {
+                "ActorRenderDispatcher", "ActorRenderer",  "ActorRenderData",
+                "EntityRenderer",        "PlayerRenderer", "HumanoidMobRenderer",
+                "MobRenderer",           "ItemActorRenderer", "ItemEntityRenderer",
+                "ItemRenderer",          "LevelRenderer",  "NameTag",
+                "ShadowRenderer",        "SkinRender",     "ActorAnimat",
+            };
+            constexpr size_t kKeywordCount = sizeof(kKeywords) / sizeof(kKeywords[0]);
+            constexpr size_t kPerKeywordCap = 40;
+            std::vector<std::vector<std::string>> hits(kKeywordCount);
+            std::vector<size_t> hitTotals(kKeywordCount, 0);
+            std::vector<std::string> sample;
+            size_t defined = 0, funcs = 0, mangled = 0;
+
+            const auto *syms = reinterpret_cast<const Elf64_Sym *>(symtab);
+            const char *str = reinterpret_cast<const char *>(strtab);
+            for (size_t i = 1; i < nsyms; ++i) {
+              const Elf64_Sym &s = syms[i];
+              if (s.st_shndx == SHN_UNDEF || s.st_value == 0) {
+                continue;
+              }
+              if (strsz && s.st_name >= strsz) {
+                continue;
+              }
+              ++defined;
+              if (ELF64_ST_TYPE(s.st_info) != STT_FUNC) {
+                continue;
+              }
+              ++funcs;
+              const char *name = str + s.st_name;
+              if (name[0] == '_' && name[1] == 'Z') {
+                ++mangled;
+              }
+              if (sample.size() < 12) {
+                sample.emplace_back(name);
+              }
+              for (size_t k = 0; k < kKeywordCount; ++k) {
+                if (std::strstr(name, kKeywords[k])) {
+                  ++hitTotals[k];
+                  if (hits[k].size() < kPerKeywordCap) {
+                    hits[k].emplace_back(name);
+                  }
+                }
+              }
+            }
+
+            writeReport("");
+            writeReport("===== SYMBOL PROBE =====");
+            writeReport("library: " + ctx.name);
+            writeReport("dynamic symbols scanned: " + std::to_string(nsyms) +
+                        " | defined: " + std::to_string(defined) +
+                        " | functions: " + std::to_string(funcs) +
+                        " | C++ mangled (_Z): " + std::to_string(mangled));
+            if (funcs < 500) {
+              writeReport("NOTE: very few exported functions -> the game binary is "
+                          "stripped; a fix would need signature scanning.");
+            }
+            writeReport("first exported functions:");
+            for (const auto &s : sample) {
+              writeReport("  " + s);
+            }
+            for (size_t k = 0; k < kKeywordCount; ++k) {
+              writeReport(std::string("-- ") + kKeywords[k] + ": " +
+                          std::to_string(hitTotals[k]) + " functions");
+              for (const auto &s : hits[k]) {
+                writeReport("  " + s);
+              }
+            }
+            writeReport("===== END SYMBOL PROBE =====");
+          }
+
+          void runWatchdog() {
+            // If no frames show up, the game probably doesn't present through eglSwapBuffers.
+            for (int i = 0; i < 40 && !gStop.load(); ++i) {
+              std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            if (!gStop.load() && gFramesSeen.load() == 0) {
+              writeReport("[watchdog] 40s after start NO frames were seen. The "
+                          "eglSwapBuffers hook never fired (the game may present frames "
+                          "differently), so frame stats are unavailable.");
+            }
+          }
+
+          void *resolveSymbol(const char *library, const char *symbol) {
+            void *handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD);
+            if (!handle) {
+              handle = dlopen(library, RTLD_NOW);
+            }
+            return handle ? dlsym(handle, symbol) : nullptr;
+          }
+
+          // ---- mod lifecycle -------------------------------------------------------------
+          class CrowdLiteMod {
+          public:
+            static CrowdLiteMod &instance() {
+              static CrowdLiteMod mod;
+              return mod;
+            }
+
+            CrowdLiteMod() : mSelf(*ll::mod::NativeMod::current()) {}
+
+            bool load() {
+              std::error_code ec;
+              std::filesystem::create_directories(mSelf.getDataDir(), ec);
+              return true;
+            }
+
+            bool enable() {
+              gStop = false;
+              gT0 = Clock::now();
+              gReportPaths.clear();
+              gReportPaths.push_back(
+                  (mSelf.getDataDir() / "crowdlite_report.txt").string());
+              gReportPaths.push_back("/sdcard/Download/CrowdLite_report.txt");
+
+              writeReport("CrowdLite Probe v" + mSelf.getVersion() +
+                              " - diagnostic report",
+                          /*truncate=*/true);
+              writeReport("device: " + prop("ro.product.manufacturer") + " " +
+                          prop("ro.product.model") + " | soc: " +
+                          prop("ro.soc.model") + " | android " +
+                          prop("ro.build.version.release") + " (sdk " +
+                          prop("ro.build.version.sdk") + ")");
+              writeReport("primary report file: " + gReportPaths[0]);
+              writeReport("Tip: set 'Scene tag' in the Mod Menu to match where you "
+                          "are standing so each line is labelled.");
+              writeReport("");
+
+              installHooks();
+              registerMenu();
+
+              mSelf.getLogger().info("Report file: {}", gReportPaths[0]);
+              mProbeThread = std::thread(runSymbolProbe);
+              mWatchdogThread = std::thread(runWatchdog);
+              return true;
+            }
+
+            bool disable() {
+              gActive = false;
+              stopThreads();
+              pl::modmenu::unregisterModule(kModuleId);
+              return true;
+            }
+
+            bool unload() {
+              gActive = false;
+              stopThreads();
+              pl::modmenu::unregisterModule(kModuleId);
+              mHooks.clear(); // removes every detour
+              return true;
+            }
+
+          private:
+            ll::mod::NativeMod &mSelf;
+            std::vector<pl::memory::HookHandle> mHooks;
+            std::thread mProbeThread;
+            std::thread mWatchdogThread;
+
+            void stopThreads() {
+              gStop = true;
+              if (mProbeThread.joinable()) {
+                mProbeThread.join();
+              }
+              if (mWatchdogThread.joinable()) {
+                mWatchdogThread.join();
+              }
+            }
+
+            template <typename Fn>
+            void hookOne(const char *label, const char *library, const char *symbol,
+                         void *detour, Fn *original) {
+              void *target = resolveSymbol(library, symbol);
+              if (!target) {
+                writeReport(std::string("[hook] ") + label + ": symbol not found");
+                return;
+              }
+              mHooks.emplace_back(target, detour,
+                                  reinterpret_cast<pl::memory::FuncPtr *>(original));
+              const bool ok = mHooks.back().installed();
+              writeReport(std::string("[hook] ") + label + ": " +
+                          (ok ? "installed" : "FAILED"));
+              if (!ok) {
+                mHooks.pop_back();
+              }
+            }
+
+            void installHooks() {
+              hookOne("eglSwapBuffers", "libEGL.so", "eglSwapBuffers",
+                      reinterpret_cast<void *>(&swapDetour), &gOrigSwap);
+              hookOne("glDrawElements", "libGLESv2.so", "glDrawElements",
+                      reinterpret_cast<void *>(&drawElementsDetour), &gOrigDrawElements);
+              hookOne("glDrawArrays", "libGLESv2.so", "glDrawArrays",
+                      reinterpret_cast<void *>(&drawArraysDetour), &gOrigDrawArrays);
+              hookOne("glDrawElementsInstanced", "libGLESv2.so",
+                      "glDrawElementsInstanced",
+                      reinterpret_cast<void *>(&drawElementsInstDetour),
+                      &gOrigDrawElementsInst);
+              hookOne("glDrawArraysInstanced", "libGLESv2.so", "glDrawArraysInstanced",
+                      reinterpret_cast<void *>(&drawArraysInstDetour),
+                      &gOrigDrawArraysInst);
+            }
+
+            void registerMenu() {
+              const bool ok =
+                  pl::modmenu::ModuleBuilder(kModuleId, "CrowdLite Probe")
+                      .modId(mSelf.getId())
+                      .description("Measures frame time, draw calls and renderer "
+                                   "symbols to diagnose lag with many players/items.")
+                      .defaultEnabled(true)
+                      .onToggle([](std::string_view moduleId, bool enabled) {
+                        if (moduleId == kModuleId) {
+                          gActive = enabled;
+                        }
+                      })
+                      .config("logFrames", "Log frame stats",
+                              pl::modmenu::ConfigType::Toggle, "true")
+                      .config("scene", "Scene tag", pl::modmenu::ConfigType::Radio, "0",
+                              "Empty area,Crowd of players,Dropped items,Other")
+                      .onConfigChanged([](std::string_view moduleId, std::string_view key,
+                                          std::string_view value) {
+                        if (moduleId != kModuleId) {
+                          return;
+                        }
+                        if (key == "logFrames") {
+                          gLogFrames = (value == "true" || value == "1");
+                        } else if (key == "scene") {
+                          int idx = std::atoi(std::string(value).c_str());
+                          for (int i = 0; i < kSceneCount; ++i) {
+                            if (value == kSceneNames[i]) {
+                              idx = i;
+                            }
+                          }
+                          gScene = std::clamp(idx, 0, kSceneCount - 1);
+                        }
+                      })
+                      .registerModule();
+              if (!ok) {
+                mSelf.getLogger().error("Mod Menu registration failed");
+              }
+            }
+          };
+
+          } // namespace
+
+          PL_REGISTER_MOD(CrowdLiteMod, CrowdLiteMod::instance())
+          CROWDLITE_EOF
+
+      - name: Fetch LeviLauncher preloader SDK
+        run: git clone --depth 1 https://github.com/LiteLDev/preloader-android.git preloader-android
+
+      - name: Configure (Android NDK, arm64)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+          echo "Using NDK: $NDK"
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --target crowdlite -j 4
+
+      - name: Package .levipack
+        run: |
+          mkdir -p dist/pack
+          cp manifest.json dist/pack/
+          cp build/out/arm64-v8a/libcrowdlite.so dist/pack/
+          cd dist/pack && zip -r ../CrowdLite.levipack . && cd ../..
+          unzip -l dist/CrowdLite.levipack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrowdLite
+          path: dist/CrowdLite.levipack
